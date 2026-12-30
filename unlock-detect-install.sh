@@ -1,5 +1,5 @@
 #!/bin/bash
-# unlock-detect-install.sh — v6.9
+# unlock-detect-install.sh — v7.0
 set -e
 if [ -n "$DEBUG_INSTALL" ]; then
 	set -x
@@ -207,6 +207,18 @@ if [ "$UPGRADE_ONLY" -eq 1 ]; then
   fi
 fi
 
+# 新增 AI 的图标：取自开源图标库 @lobehub/icons-static-svg（MIT），下载失败则显示首字母
+ICON_PATH="@lobehub/icons-static-svg"; ICON_VER="1.107.0"
+mkdir -p "${INSTALL_DIR}/icons"
+for _i in copilot:copilot-color grok:grok perplexity:perplexity-color cursor:cursor \
+          github_copilot:githubcopilot groq:groq huggingface:huggingface-color poe:poe-color; do
+  _f="${INSTALL_DIR}/icons/${_i%%:*}.svg"
+  [ -s "$_f" ] && continue
+  { curl -fsSL -m 15 -o "$_f" "https://cdn.jsdelivr.net/npm/${ICON_PATH}@${ICON_VER}/icons/${_i#*:}.svg" \
+    || curl -fsSL -m 15 -o "$_f" "https://registry.npmmirror.com/${ICON_PATH}/${ICON_VER}/files/icons/${_i#*:}.svg"; } 2>/dev/null \
+    || { rm -f "$_f"; warning "图标 ${_i%%:*} 下载失败，将显示首字母"; }
+done
+
 # 合并新配置项：传了环境变量才覆盖，升级时原配置不动
 NODE_ID="$NODE_ID" NODE_TYPE="$NODE_TYPE" CHECK_PROXY="$CHECK_PROXY" IP_FAMILY="$IP_FAMILY" STRICT="$STRICT" GEMINI_API_KEY="$GEMINI_API_KEY" \
 USE_BROWSER="$USE_BROWSER" "$PYTHON" - "$CONFIG_PATH" <<'CFGEOF'
@@ -227,7 +239,7 @@ chmod 600 "$CONFIG_PATH"
 
 cat > "${INSTALL_DIR}/app.py" <<'PYEOF'
 import os, sys, json, time, threading, re, logging, concurrent.futures
-import signal, socket, subprocess, tempfile
+import base64, signal, socket, subprocess, tempfile
 import requests
 from flask import Flask, jsonify, request
 
@@ -1181,6 +1193,19 @@ def get_status():
         return jsonify(result)
 
 
+def _icon_html(key, name):
+    """用安装时下载的图标；作为 img 引用，SVG 里的脚本不会执行"""
+    try:
+        with open(os.path.join(BASE, 'icons', key + '.svg'), 'rb') as f:
+            raw = f.read()
+        if b'<svg' in raw[:500]:
+            src = 'data:image/svg+xml;base64,' + base64.b64encode(raw).decode()
+            return f'<span class="icon-box"><img src="{src}" alt=""></span>'
+    except OSError:
+        pass
+    return f'<span class="icon-box icon-letter">{name[0]}</span>'
+
+
 @app.route(f'/ui/{SHOW_TOKEN}')
 def ui():
     with _lock:
@@ -1223,9 +1248,7 @@ def ui():
     }
 
     for _k, (_name, _, _) in EXTRA_AI.items():
-        SERVICES[_k] = (_name, "#475569",
-            '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg"><rect width="40" height="40" rx="10" fill="#475569"/>'
-            f'<text x="20" y="27" font-size="19" font-weight="700" text-anchor="middle" fill="#fff" font-family="sans-serif">{_name[0]}</text></svg>')
+        SERVICES[_k] = (_name, "#475569", _icon_html(_k, _name))
 
     def flag(cc):
         cc = (cc or "").upper()
@@ -1238,8 +1261,7 @@ def ui():
         txt_color, badge_bg, card_bg, label, badge_icon = STATUS_META.get(st, ("#374151", "#f3f4f6", "#f9fafb", st, "?"))
         region = info.get("region", "")
         detail = info.get("detail", "")
-        flag_str = flag(region)
-        region_html = f'<span class="flag-chip">{flag_str}&nbsp;{region}</span>' if region else ""
+        region_html = f'<span class="flag-chip">{region}</span>' if region else ""
         return f'''<div class="card" style="background:{card_bg}">
   <div class="card-icon">{svg}</div>
   <div class="card-body">
@@ -1344,6 +1366,9 @@ body{{
   flex-shrink:0;
 }}
 .card-icon svg{{width:40px;height:40px;}}
+.icon-box{{width:40px;height:40px;border-radius:10px;background:#fff;display:flex;align-items:center;justify-content:center}}
+.icon-box img{{width:28px;height:28px}}
+.icon-letter{{background:#475569;color:#fff;font-weight:700;font-size:19px}}
 .card-body{{flex:1;min-width:0}}
 .card-title{{
   font-size:.92rem;font-weight:600;
@@ -1358,7 +1383,7 @@ body{{
 }}
 .badge-icon{{
   width:16px;height:16px;border-radius:50%;
-  background:currentColor;color:#fff;
+  border:1.5px solid currentColor;
   display:inline-flex;align-items:center;justify-content:center;
   font-size:.65rem;font-weight:700;flex-shrink:0;
 }}
