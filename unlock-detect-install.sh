@@ -1,5 +1,5 @@
 #!/bin/bash
-# unlock-detect-install.sh — v8.7
+# unlock-detect-install.sh — v8.9
 set -e
 if [ -n "$DEBUG_INSTALL" ]; then
 	set -x
@@ -283,8 +283,12 @@ PORT           = cfg.get("port", 8080)
 CHECK_INTERVAL = cfg.get("check_interval", 1800)
 NODE_ID        = cfg.get("node_id", "")
 NODE_TYPE      = cfg.get("node_type", "")
-PANEL_URL      = cfg.get("panel_url", "").rstrip("/")
-PANEL_TOKEN    = cfg.get("panel_token", "")
+PANEL_URL      = cfg.get("panel_url", "").strip().rstrip("/")
+# 粘贴时常见的错误：前面多了 = 或引号、漏写协议，自动修正
+PANEL_URL = re.sub(r'^.*(?=https?://)', '', PANEL_URL).strip('=\'" ')
+if PANEL_URL and "://" not in PANEL_URL:
+    PANEL_URL = "https://" + PANEL_URL
+PANEL_TOKEN    = cfg.get("panel_token", "").strip('\'" ').lstrip("=")
 RESULT_PATH    = os.path.join(BASE, 'result.json')
 # 检测流量走节点本机的 socks/http 入站，出口、DNS 解锁、分流才和用户一致
 CHECK_PROXY    = cfg.get("check_proxy", "").replace('socks5://', 'socks5h://')
