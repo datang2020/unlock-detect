@@ -1,5 +1,5 @@
 #!/bin/bash
-# unlock-detect-install.sh — v8.5
+# unlock-detect-install.sh — v8.7
 set -e
 if [ -n "$DEBUG_INSTALL" ]; then
 	set -x
@@ -134,6 +134,14 @@ else
 fi
 fi # end UPGRADE_ONLY==0
 
+# 升级时发现面板信息没填，补问一次（可回车跳过）
+if [ "$UPGRADE_ONLY" -eq 1 ] && [ -t 0 ]; then
+	_has() { python3 -c "import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get(sys.argv[2]) else 1)" "${INSTALL_DIR}/config.json" "$1"; }
+	[ -n "$PANEL_URL" ] || _has panel_url || read -p "没填面板地址，请输入（可回车跳过）: " PANEL_URL || true
+	[ -n "$PANEL_TOKEN" ] || _has panel_token || read -p "没填面板 server_token，请输入（可回车跳过）: " PANEL_TOKEN || true
+	PANEL_URL="${PANEL_URL%/}"
+fi
+
 # 创建虚拟环境（每次重建，避免残留缓存问题）
 VENV="${INSTALL_DIR}/venv"
 rm -rf "$VENV"
@@ -191,8 +199,27 @@ fi
 if [ "$USE_BROWSER" = "1" ]; then
   info "安装 Chromium（约几百 MB，请稍候）..."
   export PLAYWRIGHT_BROWSERS_PATH="${INSTALL_DIR}/browsers"
-  if "${VENV}/bin/pip" install playwright --timeout 60 >/dev/null 2>&1 \
-     && "${VENV}/bin/playwright" install --with-deps --only-shell chromium >"${INSTALL_DIR}/browser-install.log" 2>&1; then
+  _blog="${INSTALL_DIR}/browser-install.log"
+  # 真正启动一次才算装好
+  browser_ok() { timeout 60 "$PYTHON" -c "
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    p.chromium.launch().close()" >>"$_blog" 2>&1; }
+  install_browser() {
+    "${VENV}/bin/pip" install playwright --timeout 60 >"$_blog" 2>&1 || return 1
+    browser_ok && return 0
+    "${VENV}/bin/playwright" install --with-deps --only-shell chromium >>"$_blog" 2>&1 && browser_ok && return 0
+    # 老系统源里缺 xvfb 之类的包会让整批依赖失败；无界面模式用不到它，改为逐个装必需库
+    echo "== 改用精简依赖重试 ==" >>"$_blog"
+    apt-get update >>"$_blog" 2>&1 || true
+    for _p in libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 libdbus-1-3 \
+              libdrm2 libgbm1 libglib2.0-0 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 \
+              libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation; do
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$_p" >>"$_blog" 2>&1 || true
+    done
+    "${VENV}/bin/playwright" install --only-shell chromium >>"$_blog" 2>&1 && browser_ok
+  }
+  if install_browser; then
     info "Chromium 安装完成"
   else
     USE_BROWSER=0
@@ -212,7 +239,7 @@ if [ "$UPGRADE_ONLY" -eq 1 ]; then
 fi
 
 # 合并新配置项：传了环境变量才覆盖，升级时原配置不动
-CHECK_DNS="$CHECK_DNS" NODE_ID="$NODE_ID" NODE_TYPE="$NODE_TYPE" CHECK_PROXY="$CHECK_PROXY" IP_FAMILY="$IP_FAMILY" STRICT="$STRICT" GEMINI_API_KEY="$GEMINI_API_KEY" \
+CHECK_DNS="$CHECK_DNS" PANEL_URL="$PANEL_URL" PANEL_TOKEN="$PANEL_TOKEN" NODE_ID="$NODE_ID" NODE_TYPE="$NODE_TYPE" CHECK_PROXY="$CHECK_PROXY" IP_FAMILY="$IP_FAMILY" STRICT="$STRICT" GEMINI_API_KEY="$GEMINI_API_KEY" \
 USE_BROWSER="$USE_BROWSER" "$PYTHON" - "$CONFIG_PATH" <<'CFGEOF'
 import json, os, sys
 p = sys.argv[1]
@@ -220,7 +247,8 @@ with open(p) as f:
     c = json.load(f)
 for env, key, default in (("CHECK_PROXY", "check_proxy", ""), ("IP_FAMILY", "ip_family", "auto"),
                           ("GEMINI_API_KEY", "gemini_api_key", ""), ("NODE_TYPE", "node_type", ""), ("NODE_ID", "node_id", ""),
-                          ("CHECK_DNS", "check_dns", "")):
+                          ("CHECK_DNS", "check_dns", ""),
+                          ("PANEL_URL", "panel_url", ""), ("PANEL_TOKEN", "panel_token", "")):
     v = os.environ.get(env, "")
     c[key] = default if v == "off" else v if v else c.get(key, default)
 for old in ("sub_url", "node_name"):
@@ -1082,7 +1110,10 @@ def _binary(key, info):
 
 
 def report_to_panel(results):
-    if not PANEL_URL or not PANEL_TOKEN or not NODE_ID:
+    missing = [n for n, v in (("面板地址", PANEL_URL), ("面板 token", PANEL_TOKEN),
+                              ("节点", parse_nodes(NODE_ID, NODE_TYPE))) if not v]
+    if missing:
+        log.warning(f"未上报面板：没填{'、'.join(missing)}")
         return
     # 通用 payload，节点类型和 ID 在下面逐个填
     base_payload = {}
