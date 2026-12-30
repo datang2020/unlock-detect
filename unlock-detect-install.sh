@@ -1,5 +1,5 @@
 #!/bin/bash
-# unlock-detect-install.sh — v8.4
+# unlock-detect-install.sh — v8.5
 set -e
 if [ -n "$DEBUG_INSTALL" ]; then
 	set -x
@@ -1107,14 +1107,10 @@ def report_to_panel(results):
         base_payload[key] = entry
     url = PANEL_URL + "/api/v1/server/xmnUnlock/unlock"
     # 只检测一次，对每个节点分别上报，失败重试，避免漏报一次就在面板上过期
-    # 后加的 AI 单独发一次：面板还不认识这些 key 时，不影响原有平台。
-    # 必须先发：有的面板每次上报会清空该节点旧结果，原有平台放最后才不会被清掉
-    extra = {k: v for k, v in base_payload.items() if k in EXTRA_AI}
-    core = {k: v for k, v in base_payload.items() if k not in EXTRA_AI}
-    jobs = [(t, n, name, part) for t, n in parse_nodes(NODE_ID, NODE_TYPE)
-            for name, part in ((" 新增AI", extra), ("", core)) if part]
-    for ntype, nid, tag, part in jobs:
-        payload = dict(part, node_id=nid)
+    # 所有平台放在同一次请求里：有的面板每次上报会先清空该节点旧结果，分开发会互相清掉
+    count = len(base_payload) - ("exit" in base_payload)
+    for ntype, nid in parse_nodes(NODE_ID, NODE_TYPE):
+        payload = dict(base_payload, node_id=nid)
         payload["node-type"] = ntype
         for attempt in range(3):
             if attempt:
@@ -1124,14 +1120,14 @@ def report_to_panel(results):
                     sess.trust_env = not (CHECK_PROXY or CHECK_DNS)   # 上报直连面板，不走检测线路
                     r = sess.post(url, json=payload, params={"token": PANEL_TOKEN}, timeout=15)
                 if r.status_code == 200:
-                    log.info(f"上报面板成功 {ntype}:{nid}{tag}（{len(part)} 项）: {r.text[:200]}")
+                    log.info(f"上报面板成功 {ntype}:{nid}（{count} 项）: {r.text[:200]}")
                     break
-                log.warning(f"上报面板失败 {ntype}:{nid}{tag}: HTTP {r.status_code} {r.text[:200]}")
+                log.warning(f"上报面板失败 {ntype}:{nid}: HTTP {r.status_code} {r.text[:200]}")
                 if 400 <= r.status_code < 500 and r.status_code != 429:
                     break       # 参数或 token 错误，重试无意义
             except Exception as e:
                 # 异常文本里带 URL，去掉 token 再写日志
-                log.error(f"上报面板异常 {ntype}:{nid}{tag}: {str(e).replace(PANEL_TOKEN, '***')}")
+                log.error(f"上报面板异常 {ntype}:{nid}: {str(e).replace(PANEL_TOKEN, '***')}")
 
 
 # ─── 调度 & 缓存 ─────────────────────────────────────────────
