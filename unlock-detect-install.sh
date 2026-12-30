@@ -1,5 +1,5 @@
 #!/bin/bash
-# unlock-detect-install.sh — v6.1
+# unlock-detect-install.sh — v6.3
 set -e
 if [ -n "$DEBUG_INSTALL" ]; then
 	set -x
@@ -38,6 +38,15 @@ fi
 
 INSTALL_DIR="/opt/${service_name}"
 
+# 节点写法：类型:ID，多个用逗号分隔，如 v2node:5,vless:3；也兼容只写 ID + NODE_TYPE
+norm_nodes() { printf '%s' "$1" | sed 's/，/,/g; s/：/:/g' | tr -d '[:space:]' | tr 'A-Z' 'a-z'; }
+valid_nodes() { [[ "$1" =~ ^([a-z0-9_-]+:)?[0-9]+(,([a-z0-9_-]+:)?[0-9]+)*$ ]]; }
+need_type() { [[ ",$1" =~ ,[0-9]+(,|$) ]]; }   # 有没写类型的 ID
+if [ -n "$NODE_ID" ]; then
+	NODE_ID=$(norm_nodes "$NODE_ID")
+	valid_nodes "$NODE_ID" || error "NODE_ID 格式错误，正确写法如 v2node:5,vless:3,anytls:2"
+fi
+
 echo_uninstall() {
 	echo "systemctl disable --now $1 ; rm -f /etc/systemd/system/$1.service ; rm -rf /opt/$1"
 }
@@ -74,17 +83,16 @@ PORT="${PORT:-${1:-3000}}"
 INTERVAL="${INTERVAL:-1800}"
 
 if [ -z "$NODE_ID" ]; then
-	read -p "请输入节点 ID（单个或多个，多个用逗号分隔，如 1 或 1,2,3，必填）: " NODE_ID || true
-	if [[ ! "$NODE_ID" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
-		error "节点 ID 格式错误，只接受正整数或逗号分隔的多个正整数（如 1 或 1,2,3）"
-	fi
+	echo "节点写法为 类型:ID，多个用逗号分隔，如 v2node:5,vless:3,anytls:2"
+	echo "类型看节点在哪张表：v2_server_v2node 就写 v2node，v2_server_vless 就写 vless"
+	read -p "请输入节点（必填）: " NODE_ID || true
+	NODE_ID=$(norm_nodes "$NODE_ID")
+	valid_nodes "$NODE_ID" || error "节点格式错误，正确写法如 v2node:5,vless:3,anytls:2"
 fi
 
-if [ -z "$NODE_TYPE" ]; then
-	read -p "请输入节点协议类型（如 vmess/vless/trojan/shadowsocks/tuic/hysteria/anytls/v2node，必填）: " NODE_TYPE || true
-	if [ -z "$NODE_TYPE" ]; then
-		error "节点协议类型不能为空"
-	fi
+if need_type "$NODE_ID" && [ -z "$NODE_TYPE" ]; then
+	read -p "有 ID 没写类型，请输入这些 ID 的协议类型（如 v2node/vless/anytls，必填）: " NODE_TYPE || true
+	[ -n "$NODE_TYPE" ] || error "节点协议类型不能为空"
 fi
 
 if [ -z "$PANEL_URL" ]; then
@@ -184,15 +192,26 @@ if [ "$USE_BROWSER" = "1" ]; then
   fi
 fi
 
+# 不同协议的节点 ID 会重复，必须带协议类型；老配置里没有就补问一次
+if [ "$UPGRADE_ONLY" -eq 1 ]; then
+  _old_type=$("$PYTHON" -c "import json,sys; print(json.load(open(sys.argv[1])).get('node_type') or '')" "$CONFIG_PATH")
+  _nodes="$NODE_ID"
+  [ -n "$_nodes" ] || _nodes=$("$PYTHON" -c "import json,sys; print(json.load(open(sys.argv[1])).get('node_id') or '')" "$CONFIG_PATH")
+  if need_type "$_nodes" && [ -z "$NODE_TYPE" ] && [ -z "$_old_type" ]; then
+    read -p "旧配置缺少节点协议类型，请输入（如 vmess/vless/trojan/shadowsocks/tuic/hysteria/anytls/v2node，必填）: " NODE_TYPE || true
+    [ -n "$NODE_TYPE" ] || error "节点协议类型不能为空"
+  fi
+fi
+
 # 合并新配置项：传了环境变量才覆盖，升级时原配置不动
-CHECK_PROXY="$CHECK_PROXY" IP_FAMILY="$IP_FAMILY" STRICT="$STRICT" GEMINI_API_KEY="$GEMINI_API_KEY" \
+NODE_ID="$NODE_ID" NODE_TYPE="$NODE_TYPE" CHECK_PROXY="$CHECK_PROXY" IP_FAMILY="$IP_FAMILY" STRICT="$STRICT" GEMINI_API_KEY="$GEMINI_API_KEY" \
 USE_BROWSER="$USE_BROWSER" "$PYTHON" - "$CONFIG_PATH" <<'CFGEOF'
 import json, os, sys
 p = sys.argv[1]
 with open(p) as f:
     c = json.load(f)
 for env, key, default in (("CHECK_PROXY", "check_proxy", ""), ("IP_FAMILY", "ip_family", "auto"),
-                          ("GEMINI_API_KEY", "gemini_api_key", "")):
+                          ("GEMINI_API_KEY", "gemini_api_key", ""), ("NODE_TYPE", "node_type", ""), ("NODE_ID", "node_id", "")):
     v = os.environ.get(env, "")
     c[key] = v if v else c.get(key, default)
 c["use_browser"] = os.environ["USE_BROWSER"] == "1"
@@ -881,6 +900,16 @@ def probe_ai_browser():
     return json.loads(lines[-1])
 
 
+def parse_nodes(ids, default_type):
+    """'v2node:5,vless:3,7' -> [('v2node', 5), ('vless', 3), (default_type, 7)]，去重"""
+    out = []
+    for item in str(ids).split(','):
+        t, _, nid = item.strip().rpartition(':')
+        if nid.isdigit() and (t or default_type, int(nid)) not in out:
+            out.append((t or default_type, int(nid)))
+    return out
+
+
 # ─── 上报面板 ────────────────────────────────────────────────
 
 _REPORT_PLATFORMS = {
@@ -905,8 +934,8 @@ def _binary(key, info):
 def report_to_panel(results):
     if not PANEL_URL or not PANEL_TOKEN or not NODE_ID:
         return
-    # 构建通用 payload（不含 node_id）
-    base_payload = {"node-type": NODE_TYPE}
+    # 通用 payload，节点类型和 ID 在下面逐个填
+    base_payload = {}
     exit_info = results.get("exit", {})
     if exit_info.get("ip") or exit_info.get("region"):
         base_payload["exit"] = {
@@ -927,10 +956,10 @@ def report_to_panel(results):
             entry["detail"] = str(info["detail"])[:200]
         base_payload[key] = entry
     url = PANEL_URL + "/api/v1/server/xmnUnlock/unlock"
-    # 对每个节点 ID 分别上报，失败重试，避免漏报一次就在面板上过期
-    node_ids = [nid.strip() for nid in str(NODE_ID).split(",") if nid.strip()]
-    for nid in node_ids:
-        payload = dict(base_payload, node_id=int(nid))
+    # 只检测一次，对每个节点分别上报，失败重试，避免漏报一次就在面板上过期
+    for ntype, nid in parse_nodes(NODE_ID, NODE_TYPE):
+        payload = dict(base_payload, node_id=nid)
+        payload["node-type"] = ntype
         for attempt in range(3):
             if attempt:
                 time.sleep(5 * attempt)
@@ -939,14 +968,14 @@ def report_to_panel(results):
                     sess.trust_env = not CHECK_PROXY   # 上报直连面板，不走检测代理
                     r = sess.post(url, json=payload, params={"token": PANEL_TOKEN}, timeout=15)
                 if r.status_code == 200:
-                    log.info(f"上报面板成功 node_id={nid}: {r.text[:80]}")
+                    log.info(f"上报面板成功 {ntype}:{nid}: {r.text[:80]}")
                     break
-                log.warning(f"上报面板失败 node_id={nid}: HTTP {r.status_code} {r.text[:200]}")
+                log.warning(f"上报面板失败 {ntype}:{nid}: HTTP {r.status_code} {r.text[:200]}")
                 if 400 <= r.status_code < 500 and r.status_code != 429:
                     break       # 参数或 token 错误，重试无意义
             except Exception as e:
                 # 异常文本里带 URL，去掉 token 再写日志
-                log.error(f"上报面板异常 node_id={nid}: {str(e).replace(PANEL_TOKEN, '***')}")
+                log.error(f"上报面板异常 {ntype}:{nid}: {str(e).replace(PANEL_TOKEN, '***')}")
 
 
 # ─── 调度 & 缓存 ─────────────────────────────────────────────
@@ -1353,7 +1382,8 @@ show_info() {
   PANEL_URL=\$(_read_cfg panel_url)
   echo ""
   echo "  服务名:       \${SERVICE}"
-  echo "  节点 ID:      \${NODE_ID}"
+  echo "  节点:         \${NODE_ID}"
+  [ -n "\$(_read_cfg node_type)" ] && echo "  默认协议类型: \$(_read_cfg node_type)"
   echo "  面板地址:     \${PANEL_URL}"
   echo "  可视化面板:   http://\${SERVER_IP}:\${PORT}/ui/\${TOKEN}"
   echo "  JSON 接口:    http://\${SERVER_IP}:\${PORT}/status/\${TOKEN}"

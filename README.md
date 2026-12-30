@@ -56,7 +56,7 @@ bash <(curl -fLSs https://raw.githubusercontent.com/datang2020/unlock-detect/mai
 
 安装时会交互式询问：
 
-- **节点 ID**（`NODE_ID`）：面板中的节点数字 ID，必填
+- **节点**（`NODE_ID`）：写成 `类型:ID`，多个用逗号分隔，如 `v2node:5,vless:3,anytls:2`。一台机器只装一个服务，检测一次，分别上报。类型看节点在哪张表：`v2_server_v2node` 写 `v2node`，`v2_server_vless` 写 `vless`
 - **面板地址**（`PANEL_URL`）：如 `https://panel.example.com`
 - **面板 Token**（`PANEL_TOKEN`）：v2board 配置中的 `server_token`
 
@@ -64,7 +64,7 @@ bash <(curl -fLSs https://raw.githubusercontent.com/datang2020/unlock-detect/mai
 
 ```bash
 S=hk-node PORT=3000 INTERVAL=1800 \
-  NODE_ID=1 \
+  NODE_ID=v2node:5,vless:3 \
   PANEL_URL=https://panel.example.com \
   PANEL_TOKEN=your_server_token \
   bash <(curl -fLSs https://raw.githubusercontent.com/datang2020/unlock-detect/main/unlock-detect-install.sh)
@@ -75,10 +75,10 @@ S=hk-node PORT=3000 INTERVAL=1800 \
 | `S` | 服务名 | `unlock-detect` |
 | `PORT` | 本地监听端口 | `3000` |
 | `INTERVAL` | 自动检测间隔（秒） | `1800` |
-| `NODE_ID` | 面板节点 ID，单个或多个（逗号分隔，如 `1` 或 `1,2,3`） | 交互输入 |
+| `NODE_ID` | 节点，`类型:ID`，多个用逗号分隔，如 `v2node:5,vless:3` | 交互输入 |
 | `PANEL_URL` | 面板地址 | 交互输入 |
 | `PANEL_TOKEN` | 面板 server_token | 交互输入 |
-| `NODE_TYPE` | 节点协议类型（vless/trojan/anytls 等） | 交互输入 |
+| `NODE_TYPE` | 兼容旧写法：`NODE_ID` 只写数字时使用的协议类型 | 空 |
 | `CHECK_PROXY` | 检测流量走的本机代理，如 `socks5://127.0.0.1:1234`，**强烈建议指向节点内核的 socks 入站** | 空（直连） |
 | `IP_FAMILY` | `auto` / `4` / `6`，节点内核是 `ipv4_only` 时填 `4` | `auto` |
 | `USE_BROWSER` | `auto` / `1` / `0`，用真实 Chromium 检测 AI 页面；auto 需内存 ≥ 900MB、磁盘 ≥ 2GB | `auto` |
