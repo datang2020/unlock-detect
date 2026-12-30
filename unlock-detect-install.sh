@@ -1,5 +1,5 @@
 #!/bin/bash
-# unlock-detect-install.sh — v7.1
+# unlock-detect-install.sh — v8.3
 set -e
 if [ -n "$DEBUG_INSTALL" ]; then
 	set -x
@@ -42,6 +42,10 @@ INSTALL_DIR="/opt/${service_name}"
 norm_nodes() { printf '%s' "$1" | sed 's/，/,/g; s/：/:/g' | tr -d '[:space:]' | tr 'A-Z' 'a-z'; }
 valid_nodes() { [[ "$1" =~ ^([a-z0-9_-]+:)?[0-9]+(,([a-z0-9_-]+:)?[0-9]+)*$ ]]; }
 need_type() { [[ ",$1" =~ ,[0-9]+(,|$) ]]; }   # 有没写类型的 ID
+if [ -n "$CHECK_DNS" ] && [ "$CHECK_DNS" != "off" ] \
+	&& [[ ! "$CHECK_DNS" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(,[0-9]{1,3}(\.[0-9]{1,3}){3})*$ ]]; then
+	error "CHECK_DNS 只能填 IPv4 地址，多个用逗号分隔，如 1.2.3.4；取消用 CHECK_DNS=off"
+fi
 if [ -n "$NODE_ID" ]; then
 	NODE_ID=$(norm_nodes "$NODE_ID")
 	valid_nodes "$NODE_ID" || error "NODE_ID 格式错误，正确写法如 v2node:5,vless:3,anytls:2"
@@ -165,9 +169,9 @@ if [ ! -f "${VENV}/bin/pip" ] && [ ! -f "${VENV}/bin/pip3" ]; then
     || error "pip 引导安装失败，请检查网络连接"
 fi
 info "安装依赖 flask / requests（请稍候）..."
-"${VENV}/bin/pip" install flask requests PySocks --timeout 60 >/dev/null 2>&1 \
-  || "${VENV}/bin/pip" install flask requests PySocks --timeout 60 --index-url https://mirrors.aliyun.com/pypi/simple/ >/dev/null 2>&1 \
-  || error "依赖安装失败，请检查网络连接或手动执行: ${VENV}/bin/pip install flask requests PySocks"
+"${VENV}/bin/pip" install flask requests PySocks dnspython --timeout 60 >/dev/null 2>&1 \
+  || "${VENV}/bin/pip" install flask requests PySocks dnspython --timeout 60 --index-url https://mirrors.aliyun.com/pypi/simple/ >/dev/null 2>&1 \
+  || error "依赖安装失败，请检查网络连接或手动执行: ${VENV}/bin/pip install flask requests PySocks dnspython"
 PYTHON="${VENV}/bin/python3"
 
 # ── AI 真实浏览器检测（USE_BROWSER=auto|1|0，auto 时内存 >= 900MB 且磁盘 >= 2GB 才装）──
@@ -208,22 +212,28 @@ if [ "$UPGRADE_ONLY" -eq 1 ]; then
 fi
 
 # 合并新配置项：传了环境变量才覆盖，升级时原配置不动
-NODE_ID="$NODE_ID" NODE_TYPE="$NODE_TYPE" CHECK_PROXY="$CHECK_PROXY" IP_FAMILY="$IP_FAMILY" STRICT="$STRICT" GEMINI_API_KEY="$GEMINI_API_KEY" \
+CHECK_DNS="$CHECK_DNS" NODE_ID="$NODE_ID" NODE_TYPE="$NODE_TYPE" CHECK_PROXY="$CHECK_PROXY" IP_FAMILY="$IP_FAMILY" STRICT="$STRICT" GEMINI_API_KEY="$GEMINI_API_KEY" \
 USE_BROWSER="$USE_BROWSER" "$PYTHON" - "$CONFIG_PATH" <<'CFGEOF'
 import json, os, sys
 p = sys.argv[1]
 with open(p) as f:
     c = json.load(f)
 for env, key, default in (("CHECK_PROXY", "check_proxy", ""), ("IP_FAMILY", "ip_family", "auto"),
-                          ("GEMINI_API_KEY", "gemini_api_key", ""), ("NODE_TYPE", "node_type", ""), ("NODE_ID", "node_id", "")):
+                          ("GEMINI_API_KEY", "gemini_api_key", ""), ("NODE_TYPE", "node_type", ""), ("NODE_ID", "node_id", ""),
+                          ("CHECK_DNS", "check_dns", "")):
     v = os.environ.get(env, "")
-    c[key] = v if v else c.get(key, default)
+    c[key] = default if v == "off" else v if v else c.get(key, default)
+for old in ("sub_url", "node_name"):
+    c.pop(old, None)
 c["use_browser"] = os.environ["USE_BROWSER"] == "1"
 c["strict"] = os.environ["STRICT"] == "1" if os.environ.get("STRICT") else c.get("strict", False)
 with open(p, "w") as f:
     json.dump(c, f, ensure_ascii=False, indent=2)
 CFGEOF
 chmod 600 "$CONFIG_PATH"
+
+# 清理旧版的订阅检测文件
+rm -f "${INSTALL_DIR}/mihomo" "${INSTALL_DIR}/mihomo.ver" "${INSTALL_DIR}/sub.json"
 
 cat > "${INSTALL_DIR}/app.py" <<'PYEOF'
 import os, sys, json, time, threading, re, logging, concurrent.futures
@@ -250,6 +260,8 @@ PANEL_TOKEN    = cfg.get("panel_token", "")
 RESULT_PATH    = os.path.join(BASE, 'result.json')
 # 检测流量走节点本机的 socks/http 入站，出口、DNS 解锁、分流才和用户一致
 CHECK_PROXY    = cfg.get("check_proxy", "").replace('socks5://', 'socks5h://')
+# 只影响检测流量的 DNS，不动系统设置；空 = 用系统 DNS
+CHECK_DNS      = [x.strip() for x in cfg.get("check_dns", "").split(",") if x.strip()]
 IP_FAMILY      = str(cfg.get("ip_family", "auto"))
 USE_BROWSER    = bool(cfg.get("use_browser", False))
 STRICT         = bool(cfg.get("strict", False))
@@ -259,7 +271,7 @@ os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', os.path.join(BASE, 'browsers')
 if CHECK_PROXY:
     for _k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'):
         os.environ[_k] = CHECK_PROXY
-elif IP_FAMILY in ('4', '6'):
+elif IP_FAMILY in ('4', '6') and not CHECK_DNS:
     import urllib3.util.connection as _u3
     _u3.allowed_gai_family = lambda: socket.AF_INET if IP_FAMILY == '4' else socket.AF_INET6
 
@@ -334,10 +346,10 @@ def check_youtube():
         return _err(e)
 
 
-def check_netflix(exit_region=''):
+def _netflix_title(title, exit_region):
     try:
         r = requests.get(
-            'https://www.netflix.com/title/81280792',
+            f'https://www.netflix.com/title/{title}',
             headers={
                 **HEADERS,
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
@@ -362,6 +374,16 @@ def check_netflix(exit_region=''):
         return {"status": "error", "detail": f"检测失败 · HTTP {r.status_code}", "region": region}
     except Exception as e:
         return _err(e)
+
+
+def check_netflix(exit_region=''):
+    """两部非自制剧，任意一部能打开就算解锁，避免单片下架造成误报"""
+    r = _netflix_title('81280792', exit_region)
+    if r['status'] == 'partial':
+        r2 = _netflix_title('70143836', exit_region)
+        if r2['status'] == 'available':
+            return r2
+    return r
 
 
 def check_disney(exit_region=''):
@@ -581,7 +603,14 @@ _GEMINI_UNSUPPORTED = ('CN', 'RU', 'BY', 'IR', 'KP', 'SY', 'CU')
 _ISO3 = {'HKG': 'HK', 'MAC': 'MO', 'CHN': 'CN', 'RUS': 'RU', 'BLR': 'BY', 'IRN': 'IR', 'PRK': 'KP',
          'SYR': 'SY', 'CUB': 'CU', 'SGP': 'SG', 'JPN': 'JP', 'TWN': 'TW', 'KOR': 'KR', 'VNM': 'VN',
          'USA': 'US', 'GBR': 'GB', 'DEU': 'DE', 'FRA': 'FR', 'NLD': 'NL', 'MYS': 'MY', 'THA': 'TH',
-         'IDN': 'ID', 'PHL': 'PH', 'IND': 'IN', 'AUS': 'AU', 'CAN': 'CA'}
+         'IDN': 'ID', 'PHL': 'PH', 'IND': 'IN', 'AUS': 'AU', 'CAN': 'CA',
+         'BRA': 'BR', 'TUR': 'TR', 'ITA': 'IT', 'ESP': 'ES', 'POL': 'PL', 'SWE': 'SE', 'CHE': 'CH',
+         'FIN': 'FI', 'NOR': 'NO', 'IRL': 'IE', 'AUT': 'AT', 'BEL': 'BE', 'DNK': 'DK', 'UKR': 'UA',
+         'KAZ': 'KZ', 'ARE': 'AE', 'ZAF': 'ZA', 'MEX': 'MX', 'ARG': 'AR', 'CHL': 'CL', 'COL': 'CO',
+         'PER': 'PE', 'NZL': 'NZ', 'ISR': 'IL', 'NGA': 'NG', 'EGY': 'EG', 'SAU': 'SA', 'PAK': 'PK',
+         'BGD': 'BD', 'KHM': 'KH', 'LAO': 'LA', 'MMR': 'MM', 'MNG': 'MN', 'ROU': 'RO', 'BGR': 'BG',
+         'CZE': 'CZ', 'HUN': 'HU', 'PRT': 'PT', 'GRC': 'GR', 'LUX': 'LU', 'EST': 'EE', 'LVA': 'LV',
+         'LTU': 'LT', 'ISL': 'IS', 'MDA': 'MD'}
 
 _RE_REGION_URL = re.compile(r'unavailable-in-region|unsupported[-_]?(?:country|region)', re.I)
 _RE_REGION_TEXT = re.compile(
@@ -598,16 +627,120 @@ _RE_CHALLENGE = re.compile(
     r'|unusual traffic from your computer', re.I)
 
 
+def _lookup(host, port, family):
+    if not CHECK_DNS or re.fullmatch(r'[\d.]+|[0-9a-fA-F:]+:[0-9a-fA-F:.]*', host):
+        return socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+    import dns.resolver
+    rs = dns.resolver.Resolver(configure=False)
+    rs.nameservers, rs.lifetime = CHECK_DNS, 6
+    out = []
+    # 和系统习惯一致，有 IPv6 时优先
+    for fam, rtype in ((socket.AF_INET6, 'AAAA'), (socket.AF_INET, 'A')):
+        if family not in (socket.AF_UNSPEC, fam) or (fam == socket.AF_INET6 and not _has_v6()):
+            continue
+        try:
+            for r in rs.resolve(host, rtype):
+                out += socket.getaddrinfo(r.address, port, fam, socket.SOCK_STREAM)
+        except dns.resolver.NoAnswer:
+            pass
+    return out
+
+
+class _FamilyProxy:
+    """只监听 127.0.0.1 的转发器：控制 IPv4/IPv6，并可用 CHECK_DNS 解析域名"""
+    def __init__(self, family):
+        self.family = family
+        self.srv = socket.create_server(('127.0.0.1', 0))
+        self.url = 'http://127.0.0.1:%d' % self.srv.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            c, _ = self.srv.accept()
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    def _serve(self, c):
+        u = None
+        try:
+            c.settimeout(20)
+            buf = b''
+            while b'\r\n\r\n' not in buf and len(buf) < 65536:
+                chunk = c.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            method, target = buf.split(b' ', 2)[:2]
+            if method != b'CONNECT':
+                c.sendall(b'HTTP/1.1 405 Method Not Allowed\r\n\r\n')
+                return
+            host, _, port = target.decode().rpartition(':')
+            for ai in _lookup(host.strip('[]'), int(port), self.family):
+                try:
+                    u = socket.socket(ai[0], ai[1])
+                    u.settimeout(8)
+                    u.connect(ai[4])
+                    break
+                except OSError:
+                    u.close()
+                    u = None
+            if u is None:
+                c.sendall(b'HTTP/1.1 502 Bad Gateway\r\n\r\n')
+                return
+            c.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
+            for s in (c, u):
+                s.settimeout(60)
+            t = threading.Thread(target=self._pipe, args=(u, c), daemon=True)
+            t.start()
+            self._pipe(c, u)
+            t.join()
+        except Exception:
+            pass
+        finally:
+            c.close()
+            if u:
+                u.close()
+
+    @staticmethod
+    def _pipe(a, b):
+        try:
+            while True:
+                data = a.recv(65536)
+                if not data:
+                    break
+                b.sendall(data)
+        except OSError:
+            pass
+        try:
+            b.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+_dns_proxies = {}
+_dns_lock = threading.Lock()
+
+
+def _dns_proxy(fam=''):
+    fam = fam or (IP_FAMILY if IP_FAMILY in ('4', '6') else '')
+    with _dns_lock:
+        if fam not in _dns_proxies:
+            _dns_proxies[fam] = _FamilyProxy(
+                {'4': socket.AF_INET, '6': socket.AF_INET6}.get(fam, socket.AF_UNSPEC))
+        return _dns_proxies[fam].url
+
+
 def _curl(url, fam=None, headers=None):
     """用 curl 请求，可强制 IPv4/IPv6；敏感头走 stdin，不出现在进程列表里"""
     with tempfile.TemporaryDirectory() as td:
         hp, bp = os.path.join(td, 'h'), os.path.join(td, 'b')
         cmd = ['curl', '-s', '-L', '--max-redirs', '5', '--compressed', '-m', str(TIMEOUT),
                '-A', UA, '-H', '@-', '-D', hp, '-o', bp, '-w', '%{http_code} %{url_effective}']
-        if fam:
-            cmd.append('-' + fam)
         if CHECK_PROXY:
             cmd += ['-x', CHECK_PROXY]
+        elif CHECK_DNS:
+            cmd += ['-x', _dns_proxy(fam)]     # 协议族由本地转发器控制
+        elif fam:
+            cmd.append('-' + fam)
         hdr = {'Accept-Language': 'en-US,en;q=0.9'}
         hdr.update(headers or {})
         try:
@@ -696,7 +829,8 @@ def probe_ai_net(name):
         d = {'web': _classify_web(name, page), 'api': None, 'loc': '', 'ip': ''}
         if name == 'gemini' and page:
             m = re.search(r',2,1,200,"([A-Z]{3})"', page['body'])   # 谷歌自己识别的地区
-            d['loc'] = _ISO3.get(m.group(1), '') if m else ''
+            d['gcode'] = m.group(1) if m else ''
+            d['loc'] = _ISO3.get(d['gcode'], '')
         if name == 'chatgpt':
             d['api'] = _classify_api(name, _curl2('https://api.openai.com/v1/models', fam))
         elif name == 'claude':
@@ -723,8 +857,13 @@ def _family_verdict(name, d):
     states = [d['web']] if name == 'gemini' else [d['web'], d['api']]
     if name == 'claude' and d['loc'] and f",{d['loc']}," not in _CLAUDE_SUPPORTED:
         return 'region'
-    if name == 'gemini' and d['loc'] in _GEMINI_UNSUPPORTED:
-        return 'region'
+    if name == 'gemini':
+        if d['loc'] in _GEMINI_UNSUPPORTED:
+            return 'region'
+        # 谷歌给出了支持的地区（且和出口一致，见 judge_ai）就算放行，不依赖浏览器。
+        # 港澳虽在官方列表，但实测会报 1060，仍要浏览器确认
+        if d['web'] == 'unknown' and d.get('gcode') and d['loc'] not in ('HK', 'MO'):
+            return 'ok'
     for bad in ('region', 'blocked'):
         if bad in states:
             return bad
@@ -749,6 +888,11 @@ def judge_ai(name, nets, browser, exit_region=''):
     # 页面没给出地区时按出口判断；Gemini 单独解锁到别的地区时以页面识别的为准
     if name == 'gemini' and region in _GEMINI_UNSUPPORTED:
         return res('unavailable', _BAD_TEXT['region'])
+
+    # 页面地区和机器出口不一致 = 靠 DNS 解锁换来的地区。页面能打开，但对话仍可能报 1060，
+    # 输入框正常也不能说明问题，所以不算可用
+    if name == 'gemini' and exit_region and any(d['loc'] and d['loc'] != exit_region for d in nets.values()):
+        return res('unavailable', '页面地区与出口不一致，对话不可用')
 
     verdicts = {f: _family_verdict(name, d) for f, d in nets.items()}
     # 双栈时一个协议族纯超时，浏览器会自动回落到另一个，不算故障
@@ -829,76 +973,6 @@ def check_extra_ai(key, exit_region=''):
 
 # ── 浏览器层（独立子进程，跑完即释放内存，卡死可整组杀掉）──
 
-class _FamilyProxy:
-    """只监听 127.0.0.1 的 CONNECT 代理，让 Chromium 也遵守 IP_FAMILY"""
-    def __init__(self, family):
-        self.family = family
-        self.srv = socket.create_server(('127.0.0.1', 0))
-        self.url = 'http://127.0.0.1:%d' % self.srv.getsockname()[1]
-        threading.Thread(target=self._accept, daemon=True).start()
-
-    def _accept(self):
-        while True:
-            c, _ = self.srv.accept()
-            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
-
-    def _serve(self, c):
-        u = None
-        try:
-            c.settimeout(20)
-            buf = b''
-            while b'\r\n\r\n' not in buf and len(buf) < 65536:
-                chunk = c.recv(4096)
-                if not chunk:
-                    return
-                buf += chunk
-            method, target = buf.split(b' ', 2)[:2]
-            if method != b'CONNECT':
-                c.sendall(b'HTTP/1.1 405 Method Not Allowed\r\n\r\n')
-                return
-            host, _, port = target.decode().rpartition(':')
-            for ai in socket.getaddrinfo(host.strip('[]'), int(port), self.family, socket.SOCK_STREAM):
-                try:
-                    u = socket.socket(ai[0], ai[1])
-                    u.settimeout(8)
-                    u.connect(ai[4])
-                    break
-                except OSError:
-                    u.close()
-                    u = None
-            if u is None:
-                c.sendall(b'HTTP/1.1 502 Bad Gateway\r\n\r\n')
-                return
-            c.sendall(b'HTTP/1.1 200 OK\r\n\r\n')
-            for s in (c, u):
-                s.settimeout(60)
-            t = threading.Thread(target=self._pipe, args=(u, c), daemon=True)
-            t.start()
-            self._pipe(c, u)
-            t.join()
-        except Exception:
-            pass
-        finally:
-            c.close()
-            if u:
-                u.close()
-
-    @staticmethod
-    def _pipe(a, b):
-        try:
-            while True:
-                data = a.recv(65536)
-                if not data:
-                    break
-                b.sendall(data)
-        except OSError:
-            pass
-        try:
-            b.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
-
-
 def _page_state(page, name):
     """看渲染后用户真正看到的内容"""
     text = page.evaluate("document.title + '\\n' + (document.body ? document.body.innerText : '')")
@@ -918,6 +992,8 @@ def browser_main():
     opts = {'headless': True, 'args': ['--disable-dev-shm-usage']}
     if CHECK_PROXY:
         opts['proxy'] = {'server': CHECK_PROXY.replace('socks5h://', 'socks5://')}
+    elif CHECK_DNS:
+        opts['proxy'] = {'server': _dns_proxy()}
     elif IP_FAMILY in ('4', '6'):
         opts['proxy'] = {'server': _FamilyProxy(
             socket.AF_INET if IP_FAMILY == '4' else socket.AF_INET6).url}
@@ -1044,7 +1120,7 @@ def report_to_panel(results):
                 time.sleep(5 * attempt)
             try:
                 with requests.Session() as sess:
-                    sess.trust_env = not CHECK_PROXY   # 上报直连面板，不走检测代理
+                    sess.trust_env = not (CHECK_PROXY or CHECK_DNS)   # 上报直连面板，不走检测线路
                     r = sess.post(url, json=payload, params={"token": PANEL_TOKEN}, timeout=15)
                 if r.status_code == 200:
                     log.info(f"上报面板成功 {ntype}:{nid}{tag}: {r.text[:80]}")
@@ -1077,6 +1153,14 @@ def run_all_checks(report=True):
 
 
 def _run_all_checks(report):
+    if CHECK_DNS and not CHECK_PROXY:
+        for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'):
+            os.environ[k] = _dns_proxy()
+        log.info(f"检测使用指定 DNS: {', '.join(CHECK_DNS)}")
+        try:
+            _lookup('www.google.com', 443, socket.AF_INET)
+        except Exception as e:
+            log.warning(f"指定的 DNS 无法解析（{type(e).__name__}），本次结果会大面积显示不支持，请检查 CHECK_DNS")
     log.info("开始流媒体解锁检测...")
 
     exit_info = check_exit_ip()
@@ -1098,7 +1182,7 @@ def _run_all_checks(report):
     for k in EXTRA_AI:
         tasks[k] = lambda k=k: check_extra_ai(k, er)
 
-    results = {'exit': exit_info}
+    results = {'exit': exit_info, 'check_mode': 'proxy' if CHECK_PROXY else 'dns' if CHECK_DNS else 'direct'}
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
         futures = {pool.submit(fn if key in AI_KEYS else (lambda fn=fn: _retry(fn))): key
                    for key, fn in tasks.items()}
@@ -1277,6 +1361,8 @@ def ui():
     updated_at  = data.get("updated_at")
     updated_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(updated_at)) if updated_at else "—"
 
+    mode_str = {"proxy": "本机代理", "dns": "指定 DNS"}.get(data.get("check_mode"), "服务器直连")
+
     streaming_keys = ["youtube_premium","netflix","disney_plus","prime_video","tiktok","bbc_iplayer","abema","bilibili_intl"]
     ai_keys        = ["chatgpt", "claude", "gemini", *EXTRA_AI, "google_play"]
 
@@ -1407,7 +1493,7 @@ body{{
       <div class="exit-sub">{exit_place}{"&nbsp;·&nbsp;" + exit_isp if exit_isp else ""}</div>
     </div>
   </div>
-  <div class="exit-time">最后检测：{updated_str}</div>
+  <div class="exit-time">最后检测：{updated_str}　线路：{mode_str}</div>
   {streaming_html}
   {ai_html}
   <div class="refresh-wrap">
