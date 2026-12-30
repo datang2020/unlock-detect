@@ -1,5 +1,5 @@
 #!/bin/bash
-# unlock-detect-install.sh — v8.3
+# unlock-detect-install.sh — v8.4
 set -e
 if [ -n "$DEBUG_INSTALL" ]; then
 	set -x
@@ -1107,11 +1107,12 @@ def report_to_panel(results):
         base_payload[key] = entry
     url = PANEL_URL + "/api/v1/server/xmnUnlock/unlock"
     # 只检测一次，对每个节点分别上报，失败重试，避免漏报一次就在面板上过期
-    # 后加的 AI 单独发一次：面板还不认识这些 key 时，不影响原有平台
+    # 后加的 AI 单独发一次：面板还不认识这些 key 时，不影响原有平台。
+    # 必须先发：有的面板每次上报会清空该节点旧结果，原有平台放最后才不会被清掉
     extra = {k: v for k, v in base_payload.items() if k in EXTRA_AI}
     core = {k: v for k, v in base_payload.items() if k not in EXTRA_AI}
     jobs = [(t, n, name, part) for t, n in parse_nodes(NODE_ID, NODE_TYPE)
-            for name, part in (("", core), (" 新增AI", extra)) if part]
+            for name, part in ((" 新增AI", extra), ("", core)) if part]
     for ntype, nid, tag, part in jobs:
         payload = dict(part, node_id=nid)
         payload["node-type"] = ntype
@@ -1123,7 +1124,7 @@ def report_to_panel(results):
                     sess.trust_env = not (CHECK_PROXY or CHECK_DNS)   # 上报直连面板，不走检测线路
                     r = sess.post(url, json=payload, params={"token": PANEL_TOKEN}, timeout=15)
                 if r.status_code == 200:
-                    log.info(f"上报面板成功 {ntype}:{nid}{tag}: {r.text[:80]}")
+                    log.info(f"上报面板成功 {ntype}:{nid}{tag}（{len(part)} 项）: {r.text[:200]}")
                     break
                 log.warning(f"上报面板失败 {ntype}:{nid}{tag}: HTTP {r.status_code} {r.text[:200]}")
                 if 400 <= r.status_code < 500 and r.status_code != 429:
