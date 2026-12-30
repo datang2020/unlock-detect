@@ -1,5 +1,5 @@
 #!/bin/bash
-# unlock-detect-install.sh — v6.3
+# unlock-detect-install.sh — v6.9
 set -e
 if [ -n "$DEBUG_INSTALL" ]; then
 	set -x
@@ -52,11 +52,15 @@ echo_uninstall() {
 }
 
 if [ -f "/etc/systemd/system/${service_name}.service" ]; then
-	hint "该服务已存在，请选择操作："
-	echo "  [u] 仅升级程序（保留现有 token/配置，推荐）"
-	echo "  [r] 彻底重装（清空所有配置，重新填写 token 等）"
-	echo "  其他键退出"
-	read -p "请选择 [u/r]: " reinstall || true
+	if [ "$UPGRADE" = "1" ]; then
+		reinstall=u
+	else
+		hint "该服务已存在，请选择操作："
+		echo "  [u] 仅升级程序（保留现有 token/配置，推荐）"
+		echo "  [r] 彻底重装（清空所有配置，重新填写 token 等）"
+		echo "  其他键退出"
+		read -p "请选择 [u/r]: " reinstall || true
+	fi
 	if [ "${reinstall,,}" == "u" ]; then
 		info "升级模式：将只更新 app.py，保留现有配置..."
 		# 只更新 app.py，跳过 config.json / 依赖安装部分
@@ -444,6 +448,9 @@ def check_tiktok(exit_region=''):
             return {"status": "unavailable", "detail": "当前地区不受支持", "region": region or exit_region}
         if re.search(r'(?:our services|this service|tiktok)\s+(?:are|is|isn\'t)?\s*(?:currently\s+)?not available\s+in\s+(?:your\s+)?(?:country|region)', body, re.I):
             return {"status": "unavailable", "detail": "当前地区不受支持", "region": region or exit_region}
+        # 这些地区首页能打开，但 TikTok 不提供服务
+        if (region or exit_region) in ('HK', 'CN', 'IN'):
+            return {"status": "unavailable", "detail": "当前地区不受支持", "region": region or exit_region}
         if code == 200 and region:
             return {"status": "available", "detail": "完整可用", "region": region}
         if code in (403, 429):
@@ -568,11 +575,21 @@ AI_READY = {
     'gemini':  'rich-textarea, textarea, [contenteditable="true"]',
 }
 
+# Gemini 不支持的地区（香港、澳门已在谷歌官方支持列表里）。
+# 输入框可能照常显示，发消息才报 1060，所以不能只看输入框
+_GEMINI_UNSUPPORTED = ('CN', 'RU', 'BY', 'IR', 'KP', 'SY', 'CU')
+_ISO3 = {'HKG': 'HK', 'MAC': 'MO', 'CHN': 'CN', 'RUS': 'RU', 'BLR': 'BY', 'IRN': 'IR', 'PRK': 'KP',
+         'SYR': 'SY', 'CUB': 'CU', 'SGP': 'SG', 'JPN': 'JP', 'TWN': 'TW', 'KOR': 'KR', 'VNM': 'VN',
+         'USA': 'US', 'GBR': 'GB', 'DEU': 'DE', 'FRA': 'FR', 'NLD': 'NL', 'MYS': 'MY', 'THA': 'TH',
+         'IDN': 'ID', 'PHL': 'PH', 'IND': 'IN', 'AUS': 'AU', 'CAN': 'CA'}
+
 _RE_REGION_URL = re.compile(r'unavailable-in-region|unsupported[-_]?(?:country|region)', re.I)
 _RE_REGION_TEXT = re.compile(
     r"unsupported_country"
     r"|(?:not|isn.t)\s+(?:currently\s+|yet\s+)?(?:supported|available)\s+in\s+(?:your|this)\s+(?:country|region|location)"
     r"|only available in certain regions"
+    r"|尚未在你所在的(?:地区|国家)|(?:在|於|在您|在你)所在的?(?:地区|地區|国家|國家).{0,8}(?:不可用|不支持|無法使用)"
+    r"|[（(]1060[）)]"
     r"|country, region, or territory not supported", re.I)
 _RE_BLOCKED = re.compile(
     r'sorry, you have been blocked|you have been blocked|error code:?\s*10(?:05|06|07|08|09|10|12|20)\b', re.I)
@@ -675,7 +692,11 @@ def _families():
 def probe_ai_net(name):
     out = {}
     for fam in _families():
-        d = {'web': _classify_web(name, _curl2(AI_WEB[name], fam)), 'api': None, 'loc': '', 'ip': ''}
+        page = _curl2(AI_WEB[name], fam)
+        d = {'web': _classify_web(name, page), 'api': None, 'loc': '', 'ip': ''}
+        if name == 'gemini' and page:
+            m = re.search(r',2,1,200,"([A-Z]{3})"', page['body'])   # 谷歌自己识别的地区
+            d['loc'] = _ISO3.get(m.group(1), '') if m else ''
         if name == 'chatgpt':
             d['api'] = _classify_api(name, _curl2('https://api.openai.com/v1/models', fam))
         elif name == 'claude':
@@ -702,6 +723,8 @@ def _family_verdict(name, d):
     states = [d['web']] if name == 'gemini' else [d['web'], d['api']]
     if name == 'claude' and d['loc'] and f",{d['loc']}," not in _CLAUDE_SUPPORTED:
         return 'region'
+    if name == 'gemini' and d['loc'] in _GEMINI_UNSUPPORTED:
+        return 'region'
     for bad in ('region', 'blocked'):
         if bad in states:
             return bad
@@ -722,6 +745,10 @@ def judge_ai(name, nets, browser, exit_region=''):
 
     def res(status, detail):
         return {'status': status, 'detail': detail, 'region': region}
+
+    # 页面没给出地区时按出口判断；Gemini 单独解锁到别的地区时以页面识别的为准
+    if name == 'gemini' and region in _GEMINI_UNSUPPORTED:
+        return res('unavailable', _BAD_TEXT['region'])
 
     verdicts = {f: _family_verdict(name, d) for f, d in nets.items()}
     # 双栈时一个协议族纯超时，浏览器会自动回落到另一个，不算故障
@@ -751,6 +778,53 @@ def judge_ai(name, nets, browser, exit_region=''):
     challenged = browser == 'challenge' or any(nets[f]['web'] == 'challenge' for f in live)
     why = '可能需要人机验证' if challenged else '部分功能可能受限'
     return res('warning' if STRICT else 'partial', '地区支持，' + why + api_note)
+
+
+# ── 其他 AI：官方入口能正常响应、没有被地区或 IP 拦截 ──
+# key: (名称, 检测地址, Cloudflare trace 域名)
+EXTRA_AI = {
+    'copilot':        ('Microsoft Copilot', 'https://copilot.microsoft.com/', ''),
+    'grok':           ('Grok', 'https://grok.com/', 'grok.com'),
+    'perplexity':     ('Perplexity', 'https://www.perplexity.ai/', 'www.perplexity.ai'),
+    'cursor':         ('Cursor', 'https://cursor.com/', ''),
+    'github_copilot': ('GitHub Copilot', 'https://api.githubcopilot.com/models', ''),
+    'groq':           ('Groq', 'https://api.groq.com/openai/v1/models', 'api.groq.com'),
+    'huggingface':    ('Hugging Face', 'https://huggingface.co/api/models?limit=1', ''),
+    'poe':            ('Poe', 'https://poe.com/', 'poe.com'),
+}
+
+
+def _extra_state(r):
+    if r is None:
+        return 'timeout'
+    if r['code'] == 451 or _RE_REGION_URL.search(r['url']) or 'unsupported_country' in r['body']:
+        return 'region'
+    if re.search(r'^cf-mitigated:\s*challenge', r['headers'], re.I | re.M):
+        return 'challenge'
+    if _RE_BLOCKED.search(r['body']) or r['code'] == 403:
+        return 'blocked'
+    # 接口不带 key 返回 400/401 = 已经放行到鉴权这一步
+    return 'ok' if r['code'] < 400 or r['code'] in (400, 401) else 'unknown'
+
+
+def check_extra_ai(key, exit_region=''):
+    _, url, trace = EXTRA_AI[key]
+    states = {f: _extra_state(_curl2(url, f)) for f in _families()}
+    region = ''
+    if trace:
+        for f in states:
+            t = _curl2(f'https://{trace}/cdn-cgi/trace', f)
+            m = re.search(r'^loc=([A-Z]{2})', t['body'], re.M) if t else None
+            if m:
+                region = m.group(1)
+                break
+    live = [v for v in states.values() if v != 'timeout']
+    good = ('ok',) if STRICT else ('ok', 'challenge')
+    if not live:
+        status = 'error'
+    else:
+        status = 'available' if all(v in good for v in live) else 'unavailable'
+    return {'status': status, 'detail': json.dumps(states), 'region': region or exit_region}
 
 
 # ── 浏览器层（独立子进程，跑完即释放内存，卡死可整组杀掉）──
@@ -916,17 +990,17 @@ _REPORT_PLATFORMS = {
     'youtube_premium', 'netflix', 'disney_plus', 'prime_video', 'tiktok',
     'bbc_iplayer', 'abema', 'bilibili_intl', 'google_play',
     'chatgpt', 'claude', 'gemini',
-}
+} | set(EXTRA_AI)
 _STATUSES = {'available', 'unavailable'}
 
 
 def _binary(key, info):
-    """对外只有 可用 / 不可用；细分原因只进日志"""
+    """对外只有 可用 / 不支持；细分原因只进日志"""
     st = info.get('status')
     ok = st in ('available', 'info')
     if key in AI_KEYS and st == 'partial':
         ok = True       # 地区和 IP 都放行，只差人机验证，真人能过
-    log.info(f"{key}: {'可用' if ok else '不可用'}（{st} {info.get('detail', '')}）")
+    log.info(f"{key}: {'可用' if ok else '不支持'}（{st} {info.get('detail', '')}）")
     return {'status': 'available' if ok else 'unavailable', 'detail': '',
             'region': info.get('region', ''), 'checked_at': info.get('checked_at') or int(time.time())}
 
@@ -957,8 +1031,13 @@ def report_to_panel(results):
         base_payload[key] = entry
     url = PANEL_URL + "/api/v1/server/xmnUnlock/unlock"
     # 只检测一次，对每个节点分别上报，失败重试，避免漏报一次就在面板上过期
-    for ntype, nid in parse_nodes(NODE_ID, NODE_TYPE):
-        payload = dict(base_payload, node_id=nid)
+    # 后加的 AI 单独发一次：面板还不认识这些 key 时，不影响原有平台
+    extra = {k: v for k, v in base_payload.items() if k in EXTRA_AI}
+    core = {k: v for k, v in base_payload.items() if k not in EXTRA_AI}
+    jobs = [(t, n, name, part) for t, n in parse_nodes(NODE_ID, NODE_TYPE)
+            for name, part in (("", core), (" 新增AI", extra)) if part]
+    for ntype, nid, tag, part in jobs:
+        payload = dict(part, node_id=nid)
         payload["node-type"] = ntype
         for attempt in range(3):
             if attempt:
@@ -968,14 +1047,14 @@ def report_to_panel(results):
                     sess.trust_env = not CHECK_PROXY   # 上报直连面板，不走检测代理
                     r = sess.post(url, json=payload, params={"token": PANEL_TOKEN}, timeout=15)
                 if r.status_code == 200:
-                    log.info(f"上报面板成功 {ntype}:{nid}: {r.text[:80]}")
+                    log.info(f"上报面板成功 {ntype}:{nid}{tag}: {r.text[:80]}")
                     break
-                log.warning(f"上报面板失败 {ntype}:{nid}: HTTP {r.status_code} {r.text[:200]}")
+                log.warning(f"上报面板失败 {ntype}:{nid}{tag}: HTTP {r.status_code} {r.text[:200]}")
                 if 400 <= r.status_code < 500 and r.status_code != 429:
                     break       # 参数或 token 错误，重试无意义
             except Exception as e:
                 # 异常文本里带 URL，去掉 token 再写日志
-                log.error(f"上报面板异常 {ntype}:{nid}: {str(e).replace(PANEL_TOKEN, '***')}")
+                log.error(f"上报面板异常 {ntype}:{nid}{tag}: {str(e).replace(PANEL_TOKEN, '***')}")
 
 
 # ─── 调度 & 缓存 ─────────────────────────────────────────────
@@ -1016,9 +1095,11 @@ def _run_all_checks(report):
     }
     for k in AI_KEYS:
         tasks[k] = lambda k=k: probe_ai_net(k)
+    for k in EXTRA_AI:
+        tasks[k] = lambda k=k: check_extra_ai(k, er)
 
     results = {'exit': exit_info}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
         futures = {pool.submit(fn if key in AI_KEYS else (lambda fn=fn: _retry(fn))): key
                    for key, fn in tasks.items()}
         for fut in concurrent.futures.as_completed(futures):
@@ -1109,7 +1190,7 @@ def ui():
     STATUS_META = {
         "available":   ("#15803d", "#dcfce7", "#f0fdf4", "可用",  "✓"),
         "partial":     ("#92400e", "#fef3c7", "#fffbeb", "部分",  "~"),
-        "unavailable": ("#b91c1c", "#fee2e2", "#fff1f2", "不可用",  "✕"),
+        "unavailable": ("#b91c1c", "#fee2e2", "#fff1f2", "不支持",  "✕"),
         "warning":     ("#92400e", "#fef3c7", "#fffbeb", "警告",  "!"),
         "error":       ("#374151", "#f3f4f6", "#f9fafb", "失败",  "!"),
         "info":        ("#1d4ed8", "#dbeafe", "#eff6ff", "信息",  "i"),
@@ -1140,6 +1221,11 @@ def ui():
         "gemini": ("Gemini", "#4E82EE",
             '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg"><rect width="40" height="40" rx="10" fill="#fff"/><svg x="1" y="1" width="38" height="38" viewBox="0 0 296 298" xmlns="http://www.w3.org/2000/svg"><mask id="gmia" width="296" height="298" x="0" y="0" maskUnits="userSpaceOnUse" style="mask-type:alpha"><path fill="#3186FF" d="M141.201 4.886c2.282-6.17 11.042-6.071 13.184.148l5.985 17.37a184.004 184.004 0 0 0 111.257 113.049l19.304 6.997c6.143 2.227 6.156 10.91.02 13.155l-19.35 7.082a184.001 184.001 0 0 0-109.495 109.385l-7.573 20.629c-2.241 6.105-10.869 6.121-13.133.025l-7.908-21.296a184 184 0 0 0-109.02-108.658l-19.698-7.239c-6.102-2.243-6.118-10.867-.025-13.132l20.083-7.467A183.998 183.998 0 0 0 133.291 26.28l7.91-21.394Z"/></mask><g mask="url(#gmia)"><g filter="url(#gmib)"><ellipse cx="163" cy="149" fill="#3689FF" rx="196" ry="159"/></g><g filter="url(#gmic)"><ellipse cx="33.5" cy="142.5" fill="#F6C013" rx="68.5" ry="72.5"/></g><g filter="url(#gmid)"><ellipse cx="19.5" cy="148.5" fill="#F6C013" rx="68.5" ry="72.5"/></g><g filter="url(#gmie)"><path fill="#FA4340" d="M194 10.5C172 82.5 65.5 134.333 22.5 135L144-66l50 76.5Z"/></g><g filter="url(#gmif)"><path fill="#FA4340" d="M190.5-12.5C168.5 59.5 62 111.333 19 112L140.5-89l50 76.5Z"/></g><g filter="url(#gmig)"><path fill="#14BB69" d="M194.5 279.5C172.5 207.5 66 155.667 23 155l121.5 201 50-76.5Z"/></g><g filter="url(#gmih)"><path fill="#14BB69" d="M196.5 320.5C174.5 248.5 68 196.667 25 196l121.5 201 50-76.5Z"/></g></g><defs><filter id="gmib" width="464" height="390" x="-69" y="-46" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_69_17998" stdDeviation="18"/></filter><filter id="gmic" width="265" height="273" x="-99" y="6" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_69_17998" stdDeviation="32"/></filter><filter id="gmid" width="265" height="273" x="-113" y="12" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_69_17998" stdDeviation="32"/></filter><filter id="gmie" width="299.5" height="329" x="-41.5" y="-130" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_69_17998" stdDeviation="32"/></filter><filter id="gmif" width="299.5" height="329" x="-45" y="-153" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_69_17998" stdDeviation="32"/></filter><filter id="gmig" width="299.5" height="329" x="-41" y="91" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_69_17998" stdDeviation="32"/></filter><filter id="gmih" width="299.5" height="329" x="-39" y="132" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feFlood flood-opacity="0" result="BackgroundImageFix"/><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape"/><feGaussianBlur result="effect1_foregroundBlur_69_17998" stdDeviation="32"/></filter></defs></svg></svg>'),
     }
+
+    for _k, (_name, _, _) in EXTRA_AI.items():
+        SERVICES[_k] = (_name, "#475569",
+            '<svg viewBox="0 0 40 40" xmlns="http://www.w3.org/2000/svg"><rect width="40" height="40" rx="10" fill="#475569"/>'
+            f'<text x="20" y="27" font-size="19" font-weight="700" text-anchor="middle" fill="#fff" font-family="sans-serif">{_name[0]}</text></svg>')
 
     def flag(cc):
         cc = (cc or "").upper()
@@ -1175,7 +1261,7 @@ def ui():
     updated_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(updated_at)) if updated_at else "—"
 
     streaming_keys = ["youtube_premium","netflix","disney_plus","prime_video","tiktok","bbc_iplayer","abema","bilibili_intl"]
-    ai_keys        = ["google_play","chatgpt","claude","gemini"]
+    ai_keys        = ["chatgpt", "claude", "gemini", *EXTRA_AI, "google_play"]
 
     _empty = {"status": "unavailable", "detail": ""}
 
@@ -1412,7 +1498,7 @@ menu() {
       systemctl status "\${SERVICE}" --no-pager -l
       ;;
     2)
-      S="\${SERVICE}" bash <(curl -fLSs "\${SCRIPT_URL}")
+      UPGRADE=1 S="\${SERVICE}" bash <(curl -fLSs "\${SCRIPT_URL}")
       ;;
     3)
       S="\${SERVICE}" bash <(curl -fLSs "\${SCRIPT_URL}")
@@ -1450,7 +1536,7 @@ if [ -z "\$1" ]; then
 else
   case "\$1" in
     status)  show_info ; systemctl status "\${SERVICE}" --no-pager -l ;;
-    upgrade) S="\${SERVICE}" bash <(curl -fLSs "\${SCRIPT_URL}") ;;
+    upgrade) UPGRADE=1 S="\${SERVICE}" bash <(curl -fLSs "\${SCRIPT_URL}") ;;
     restart) systemctl restart "\${SERVICE}" && echo "已重启" ;;
     test)    "\${INSTALL_DIR}/venv/bin/python3" "\${INSTALL_DIR}/app.py" --once ;;
     log)     journalctl -u "\${SERVICE}" -f ;;

@@ -46,7 +46,8 @@ S=ip-api PORT=8080 bash <(curl -fLSs https://raw.githubusercontent.com/datang202
 | 分类 | 平台 |
 |---|---|
 | 流媒体 | YouTube Premium、Netflix、Disney+、Prime Video、TikTok、BBC iPlayer、ABEMA、哔哩哔哩港澳台 |
-| AI 服务 | Google Play 地区、ChatGPT、Claude、Gemini |
+| AI 服务 | ChatGPT、Claude、Gemini、Microsoft Copilot、Grok、Perplexity、Cursor、GitHub Copilot、Groq、Hugging Face、Poe |
+| 其他 | Google Play 地区 |
 
 ### 安装
 
@@ -82,12 +83,12 @@ S=hk-node PORT=3000 INTERVAL=1800 \
 | `CHECK_PROXY` | 检测流量走的本机代理，如 `socks5://127.0.0.1:1234`，**强烈建议指向节点内核的 socks 入站** | 空（直连） |
 | `IP_FAMILY` | `auto` / `4` / `6`，节点内核是 `ipv4_only` 时填 `4` | `auto` |
 | `USE_BROWSER` | `auto` / `1` / `0`，用真实 Chromium 检测 AI 页面；auto 需内存 ≥ 900MB、磁盘 ≥ 2GB | `auto` |
-| `STRICT` | `1` = AI 页面遇到人机验证时也算不可用 | `0` |
+| `STRICT` | `1` = AI 页面遇到人机验证时也算不支持 | `0` |
 | `GEMINI_API_KEY` | 可选，额外检测 Gemini API 是否封锁该 IP | 空 |
 
 ### 检测结果
 
-只有两种：`available`（可用）、`unavailable`（不可用）。确认不了、检测失败、仅部分内容可看，都算不可用。
+只有两种：`available`（可用）、`unavailable`（不支持）。确认不了、检测失败、仅部分内容可看，都算不支持。
 
 每个平台带 `checked_at`（Unix 秒）。修改 `INTERVAL` 后，要同步修改面板上该节点的检测间隔。
 
