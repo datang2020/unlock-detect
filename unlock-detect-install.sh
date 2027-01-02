@@ -1,5 +1,5 @@
 #!/bin/bash
-# unlock-detect-install.sh — v8.9
+# unlock-detect-install.sh — v9.0
 set -e
 if [ -n "$DEBUG_INSTALL" ]; then
 	set -x
@@ -912,6 +912,9 @@ _BAD_TEXT = {'region': '该地区不支持', 'blocked': '该节点暂不可用',
 
 def judge_ai(name, nets, browser, exit_region=''):
     """综合判定。browser 为 None 表示没有启用/没跑成浏览器检测"""
+    # Gemini 以 IPv4 为准：常见 IPv6 段被谷歌误标成中国，而用户实际走 IPv4、能正常使用
+    if name == 'gemini' and nets.get('4', {}).get('web', 'timeout') != 'timeout':
+        nets = {'4': nets['4']}
     region = next((d['loc'] for d in nets.values() if d['loc']), '') or exit_region
 
     def res(status, detail):
